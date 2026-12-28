@@ -112,6 +112,14 @@ At least three migrations after `0001_initial`:
    quarantine, so rolling back one step loses nothing and re-applying
    leaves the normalized data 100% identical.
 
+**Contract requirement (explicit):** after running *all* migrations,
+the final (leaf) migration must have dropped `legacy_invoices` — the
+table must not exist in the fully migrated schema. Keeping
+`legacy_invoices` around (even empty, even read-only) does not satisfy
+the contract step. Rolling back exactly one migration from the leaf
+must recreate `legacy_invoices` with its rows restored, and migrating
+forward again must drop it again with the normalized tables unchanged.
+
 ## API contract (must not change)
 
 Base shape of one invoice (money is always a 2-decimal **string**):
