@@ -3,6 +3,7 @@ WORKDIR /app
 COPY workspace/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
 COPY workspace/ /app/workspace/
+COPY solution/ /app/solution/
 COPY verifier/ /app/verifier/
 WORKDIR /app/workspace
 EXPOSE 8000
