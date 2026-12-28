@@ -5,8 +5,9 @@ Runs against a FRESH database (DATABASE_URL). It migrates to the legacy
 0001 schema, injects adversarial dirty rows with raw SQL, snapshots them,
 runs the candidate's migrations, then checks conservation, quarantine,
 database-level constraints, API compatibility and one-step rollback.
-It never imports candidate models/views: only raw SQL + HTTP + the
-migration graph are observed.
+It never imports candidate models/views: only raw SQL, the migration
+graph, and HTTP requests issued in-process via django.test.Client are
+observed (no live server is started).
 
 Usage:
   DATABASE_URL=postgresql://... python verifier/verify.py --mode solution
@@ -248,8 +249,14 @@ def main():
                      "grouped by normalized email", "constraint: illegal status",
                      "constraint: duplicate email", "constraint: case-variant email",
                      "constraint: FK to missing account", "constraint: quantity <= 0",
-                     "constraint: negative unit_price", "API list matches new schema",
-                     "API include_deleted", "API detail + 404",
+                     "constraint: negative unit_price",
+                     "constraint: negative total_amount",
+                     "constraint: negative line_total",
+                     "money columns numeric scale=2",
+                     "API list matches new schema",
+                     "API include_deleted", "API status filter",
+                     "API email filter", "API detail + 404",
+                     "API soft-deleted detail 404",
                      "API POST lands in new tables",
                      "API POST validation", "direct write visible via API",
                      "rollback one step + re-apply lossless"):
@@ -396,6 +403,39 @@ def main():
     must_reject("constraint: negative unit_price rejected by DB", "invoice_line_items",
                 {"invoice_id": some_invoice, "description": "bad", "quantity": 1,
                  "unit_price": Decimal("-1.00"), "line_total": Decimal("-1.00")})
+    must_reject("constraint: negative total_amount rejected by DB", "invoices",
+                {"account_id": alice["id"], "status": "paid",
+                 "total_amount": Decimal("-1.00"), "legacy_id": 999000004})
+    must_reject("constraint: negative line_total rejected by DB",
+                "invoice_line_items",
+                {"invoice_id": some_invoice, "description": "bad", "quantity": 1,
+                 "unit_price": Decimal("1.00"), "line_total": Decimal("-1.00")})
+
+    # Money columns must be numeric with scale 2 (not float/double).
+    money_cols = {("invoices", "total_amount"),
+                  ("invoice_line_items", "unit_price"),
+                  ("invoice_line_items", "line_total")}
+    if connection.vendor == "postgresql":
+        rows = fetch(
+            "SELECT table_name, column_name, data_type, numeric_scale"
+            " FROM information_schema.columns"
+            " WHERE table_schema = current_schema()"
+            " AND (table_name, column_name) IN"
+            " (('invoices','total_amount'),"
+            "  ('invoice_line_items','unit_price'),"
+            "  ('invoice_line_items','line_total'))")
+        scale_ok = {(r["table_name"], r["column_name"]) for r in rows} == money_cols \
+            and all(r["data_type"] == "numeric" and r["numeric_scale"] == 2
+                    for r in rows)
+        scale_detail = f"information_schema={rows}"
+    else:  # SQLite convenience fallback: declared type must be decimal(12,2)-like
+        scale_ok, scale_detail = True, ""
+        for table, col in sorted(money_cols):
+            decl = {r["name"]: (r["type"] or "").lower()
+                    for r in fetch(f"PRAGMA table_info({table})")}
+            if "decimal" not in decl.get(col, "") and "numeric" not in decl.get(col, ""):
+                scale_ok, scale_detail = False, f"{table}.{col} type={decl.get(col)}"
+    check("money columns are numeric scale=2", scale_ok, scale_detail)
 
     # ---- API compatibility ----
     client = Client()
@@ -423,6 +463,24 @@ def main():
     check("API GET include_deleted=1 shows soft-deleted legal rows",
           resp_all.status_code == 200
           and {r["id"] for r in resp_all.json().get("data", [])} == set(expected_legal))
+    want_paid = {lid for lid, (row, parsed) in expected_legal.items()
+                 if row["is_deleted"] == 0 and parsed["status"] == "paid"}
+    resp_status = client.get("/api/invoices/?status=paid")
+    resp_alias = client.get("/api/invoices/?status=PAID")
+    check("API GET ?status= filter (canonical + alias/case)",
+          resp_status.status_code == 200
+          and {r["id"] for r in resp_status.json().get("data", [])} == want_paid
+          and resp_alias.status_code == 200
+          and {r["id"] for r in resp_alias.json().get("data", [])} == want_paid,
+          f"want_paid={sorted(want_paid)}")
+    want_alice = {lid for lid, (row, parsed) in expected_legal.items()
+                  if row["is_deleted"] == 0
+                  and parsed["email"] == "alice@example.test"}
+    resp_email = client.get("/api/invoices/?email=Alice@Example.Test")
+    check("API GET ?email= filter (case-insensitive)",
+          resp_email.status_code == 200
+          and {r["id"] for r in resp_email.json().get("data", [])} == want_alice,
+          f"want_alice={sorted(want_alice)}")
     one = client.get("/api/invoices/1001/")
     missing = client.get("/api/invoices/2001/")  # quarantined: must 404
     check("API GET detail + quarantined id 404",
@@ -430,6 +488,12 @@ def main():
           and one.json().get("customer_email") == "alice@example.test"
           and missing.status_code == 404,
           f"detail={one.status_code} quarantined={missing.status_code}")
+    deleted = client.get("/api/invoices/1005/")  # soft-deleted legal row
+    deleted_shown = client.get("/api/invoices/1005/?include_deleted=1")
+    check("API GET soft-deleted detail 404 unless include_deleted=1",
+          deleted.status_code == 404 and deleted_shown.status_code == 200
+          and deleted_shown.json().get("is_deleted") is True,
+          f"deleted={deleted.status_code} shown={deleted_shown.status_code}")
 
     before_max = max(r["id"] for r in snapshot)
     resp = client.post("/api/invoices/", data=json.dumps({
