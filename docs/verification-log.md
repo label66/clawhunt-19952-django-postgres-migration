@@ -1,10 +1,17 @@
 # Verification log
 
-Real runs recorded 2026-12-28T19:30:40+08:00 (Asia/Shanghai). Environment: Python 3.12,
+Real runs recorded 2026-12-28T19:44:23+08:00 (Asia/Shanghai), after the verifier was extended
+(8 DB constraint probes, numeric scale check, API status/email filters,
+soft-deleted detail 404; 29 checks total). Environment: Python 3.12,
 Django 5.2.20, psycopg 3, PostgreSQL 16.2 (pgserver-bundled real
 PostgreSQL, unix socket). Each verifier run used a fresh, empty database
 (`billing_baseline` / `billing_solution`). SQLite was used only for fast
-iteration during development and is not delivery evidence.
+iteration during development and is not delivery evidence. Docker was not
+available in the recording environment, so the Docker path in README.md
+was not executed here; the equivalent local commands below were run
+against real PostgreSQL 16.2. GitHub Actions is not enabled on the
+repository (workflow upload rejected with HTTP 403, token has no
+`workflows` permission); see README "CI status".
 
 Commands:
 
@@ -17,7 +24,7 @@ DATABASE_URL=postgresql://postgres:@/billing_solution?host=/tmp/pg19952 \
 python workspace/manage.py makemigrations --check --dry-run
 ```
 
-## Baseline (must FAIL) — exit 1, 0/23 checks passed
+## Baseline (must FAIL) — exit 1, 0/29 checks passed
 
 ```text
 mode=baseline db=postgresql PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
@@ -44,17 +51,23 @@ Running migrations:
 [FAIL] constraint: FK to missing account -- normalized tables missing
 [FAIL] constraint: quantity <= 0 -- normalized tables missing
 [FAIL] constraint: negative unit_price -- normalized tables missing
+[FAIL] constraint: negative total_amount -- normalized tables missing
+[FAIL] constraint: negative line_total -- normalized tables missing
+[FAIL] money columns numeric scale=2 -- normalized tables missing
 [FAIL] API list matches new schema -- normalized tables missing
 [FAIL] API include_deleted -- normalized tables missing
+[FAIL] API status filter -- normalized tables missing
+[FAIL] API email filter -- normalized tables missing
 [FAIL] API detail + 404 -- normalized tables missing
+[FAIL] API soft-deleted detail 404 -- normalized tables missing
 [FAIL] API POST lands in new tables -- normalized tables missing
 [FAIL] API POST validation -- normalized tables missing
 [FAIL] direct write visible via API -- normalized tables missing
 [FAIL] rollback one step + re-apply lossless -- normalized tables missing
-SUMMARY mode=baseline: 0/23 checks passed
+SUMMARY mode=baseline: 0/29 checks passed
 ```
 
-## Reference solution (must PASS) — exit 0, 23/23 checks passed
+## Reference solution (must PASS) — exit 0, 29/29 checks passed
 
 ```text
 mode=solution db=postgresql PostgreSQL 16.2 on x86_64-pc-linux-gnu, compiled by gcc (GCC) 10.2.1 20210130 (Red Hat 10.2.1-11), 64-bit
@@ -83,14 +96,20 @@ Running migrations:
 [PASS] constraint: FK to missing account rejected by DB
 [PASS] constraint: quantity <= 0 rejected by DB
 [PASS] constraint: negative unit_price rejected by DB
+[PASS] constraint: negative total_amount rejected by DB
+[PASS] constraint: negative line_total rejected by DB
+[PASS] money columns are numeric scale=2 -- information_schema=[{'table_name': 'invoices', 'column_name': 'total_amount', 'data_type': 'numeric', 'numeric_scale': 2}, {'table_name': 'invoice_line_items', 'column_name': 'unit_price', 'data_type': 'numeric', 'numeric_scale': 2}, {'table_name': 'invoice_line_items', 'column_name': 'line_total', 'data_type': 'numeric', 'numeric_scale': 2}]
 [PASS] API GET list matches new schema (deleted/quarantine hidden) -- status=200 ids=[1001, 1002, 1003, 1004, 1006, 1007, 1008, 1009, 1011]
 [PASS] API GET include_deleted=1 shows soft-deleted legal rows
+[PASS] API GET ?status= filter (canonical + alias/case) -- want_paid=[1001, 1002, 1009, 1011]
+[PASS] API GET ?email= filter (case-insensitive) -- want_alice=[1001, 1002]
 [PASS] API GET detail + quarantined id 404 -- detail=200 quarantined=404
-[PASS] API POST lands in new tables, reuses account, sequence-safe id -- status=201 body={'id': 2020, 'customer_email': 'alice@example.test', 'status': 'paid', 'line_items': [{'description': 'New work', 'quantity': 2, 'unit_price': '0.10', 'line_total': '0.20'}, {'description': 'More', 'quantity': 1, 'unit_price': '0.20', 'line_total': '0.20'}], 'total_amount': '0.40', 'is_deleted': False, 'created_at': '2026-12-28T11:30:04.450072+00:00'}
+[PASS] API GET soft-deleted detail 404 unless include_deleted=1 -- deleted=404 shown=200
+[PASS] API POST lands in new tables, reuses account, sequence-safe id -- status=201 body={'id': 2021, 'customer_email': 'alice@example.test', 'status': 'paid', 'line_items': [{'description': 'New work', 'quantity': 2, 'unit_price': '0.10', 'line_total': '0.20'}, {'description': 'More', 'quantity': 1, 'unit_price': '0.20', 'line_total': '0.20'}], 'total_amount': '0.40', 'is_deleted': False, 'created_at': '2026-12-28T11:44:16.378714+00:00'}
 [PASS] API POST validation rejects bad status/quantity with 400 -- bad_status=400 bad_qty=400
-[PASS] direct new-table write visible via API GET -- status=200 id=2021
+[PASS] direct new-table write visible via API GET -- status=200 id=2022
 [PASS] rollback one step restores legacy, re-apply 100% identical -- target=0003_backfill legacy_rows_after_rollback=30 mid_equal=True after_equal=True
-SUMMARY mode=solution: 23/23 checks passed
+SUMMARY mode=solution: 29/29 checks passed
 ```
 
 ## makemigrations --check (solution applied)
@@ -102,9 +121,9 @@ No changes detected
 
 ## Extra checks run on the same PostgreSQL 16.2
 
-- `seed_legacy` on the baseline seeds 14 dirty legacy rows and refuses to
-  run twice without `--force` (second run prints
-  `legacy_invoices not empty; use --force to reseed`).
+- `seed_legacy` on the baseline seeds 14 dirty legacy rows and is
+  idempotent: a second run without `--force` prints
+  `legacy_invoices not empty; use --force to reseed` and changes nothing.
 - Backfill idempotency / full rollback cycle: after a passing solution
   verifier run (13 invoices incl. API-created + direct-written rows,
   17 quarantined), `migrate billing 0002` then `migrate billing`
