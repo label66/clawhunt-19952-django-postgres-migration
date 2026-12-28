@@ -1,0 +1,63 @@
+name: verify
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  baseline-must-fail:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: billing_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/billing_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r workspace/requirements.txt
+      - name: Baseline must FAIL the verifier
+        run: |
+          set +e
+          python verifier/verify.py --mode baseline
+          code=$?
+          echo "baseline verifier exit code: $code"
+          test "$code" -ne 0
+
+  solution-must-pass:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: billing_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s --health-timeout 2s --health-retries 15
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/billing_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r workspace/requirements.txt
+      - name: Apply reference solution
+        run: bash solution/apply.sh
+      - name: No missing migrations
+        run: python workspace/manage.py makemigrations --check --dry-run
+      - name: Reference solution must PASS the verifier
+        run: python verifier/verify.py --mode solution
